@@ -46,6 +46,7 @@ CATEGORY_MAP = {
 RADIUS_NM = 250
 POLL_INTERVAL_SEC = 12
 IDLE_TIMEOUT_SEC = 60
+OPENSKY_TTL_SEC = 30
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36",
     "Accept": "application/json",
@@ -67,6 +68,7 @@ state = {
 trails: dict[str, deque] = {}
 intel_cache: dict[str, dict] = {}
 wx_cache: dict[str, tuple[float, object]] = {}
+opensky_cache: dict[str, tuple[float, list[dict]]] = {}
 
 last_client_ping = time.time()
 wake_event = asyncio.Event()
@@ -231,6 +233,54 @@ async def fetch_feed(client: httpx.AsyncClient, url: str, name: str):
         return name, []
 
 
+async def fetch_opensky_bbox(client: httpx.AsyncClient, icao: str, lat0: float, lon0: float):
+    now = time.time()
+    cached = opensky_cache.get(icao)
+    if cached and now - cached[0] < OPENSKY_TTL_SEC:
+        return "OPENSKY" if cached[1] else None, cached[1]
+
+    # ~3.5 deg span keeps bounding box <= 25 sq deg (1 credit tier on OpenSky)
+    span = 1.75
+    url = (
+        f"https://opensky-network.org/api/states/all"
+        f"?lamin={lat0 - span:.4f}&lomin={lon0 - span:.4f}&lamax={lat0 + span:.4f}&lomax={lon0 + span:.4f}"
+    )
+    try:
+        r = await client.get(url, headers=HEADERS, timeout=9.0)
+        r.raise_for_status()
+        states = r.json().get("states") or []
+        normalized = []
+        for s in states:
+            if not isinstance(s, list) or len(s) < 12:
+                continue
+            hex_id = (s[0] or "").strip().upper()
+            lon = s[5]
+            lat = s[6]
+            if not hex_id or lat is None or lon is None:
+                continue
+            on_ground = bool(s[8])
+            baro_alt = s[7]
+            alt_ft = "ground" if on_ground else (round(baro_alt * 3.28084) if isinstance(baro_alt, (int, float)) else 0)
+            gs_kt = round((s[9] or 0) * 1.94384)
+            vrate_fpm = round((s[11] or 0) * 196.85)
+            normalized.append({
+                "hex": hex_id,
+                "flight": (s[1] or "").strip(),
+                "lat": lat,
+                "lon": lon,
+                "alt_baro": alt_ft,
+                "gs": gs_kt,
+                "track": s[10] or 0,
+                "baro_rate": vrate_fpm,
+                "squawk": (s[14] or "").strip() if len(s) > 14 else "",
+            })
+        opensky_cache[icao] = (now, normalized)
+        return "OPENSKY" if normalized else None, normalized
+    except Exception:
+        opensky_cache[icao] = (now, cached[1] if cached else [])
+        return None, cached[1] if cached else []
+
+
 async def poll_airspace():
     async with httpx.AsyncClient(follow_redirects=True) as client:
         while True:
@@ -240,17 +290,21 @@ async def poll_airspace():
 
             sec = SECTORS[state["sector"]]
             lat0, lon0, elev0 = sec["lat"], sec["lon"], sec["elev_ft"]
-            feeds = [
+            adsb_feeds = [
                 (f"https://api.adsb.lol/v2/point/{lat0}/{lon0}/{RADIUS_NM}", "ADSB.LOL"),
                 (f"https://opendata.adsb.fi/api/v3/lat/{lat0}/lon/{lon0}/dist/{RADIUS_NM}", "ADSB.FI"),
                 (f"https://api.adsb.one/v2/point/{lat0}/{lon0}/{RADIUS_NM}", "ADSB.ONE"),
             ]
             try:
-                results = await asyncio.gather(*(fetch_feed(client, u, n) for u, n in feeds))
+                adsb_results, (os_name, os_list) = await asyncio.gather(
+                    asyncio.gather(*(fetch_feed(client, u, n) for u, n in adsb_feeds)),
+                    fetch_opensky_bbox(client, sec["icao"], lat0, lon0),
+                )
+
                 merged: dict[str, dict] = {}
                 active_sources = []
 
-                for name, ac_list in results:
+                for name, ac_list in adsb_results:
                     if ac_list:
                         active_sources.append(name)
                     for ac in ac_list:
@@ -258,6 +312,13 @@ async def poll_airspace():
                         if not hex_id or ac.get("lat") is None or ac.get("lon") is None:
                             continue
                         if hex_id not in merged or (ac.get("flight") and not merged[hex_id].get("flight")):
+                            merged[hex_id] = ac
+
+                if os_list:
+                    active_sources.append(os_name)
+                    for ac in os_list:
+                        hex_id = ac["hex"]
+                        if hex_id not in merged:
                             merged[hex_id] = ac
 
                 if not active_sources:
