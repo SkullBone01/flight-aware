@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 SECTORS = {
     "VABB": {
@@ -234,7 +234,6 @@ async def fetch_feed(client: httpx.AsyncClient, url: str, name: str):
 async def poll_airspace():
     async with httpx.AsyncClient(follow_redirects=True) as client:
         while True:
-            # Render-friendly idle pause: stop hitting external APIs if nobody is viewing
             if state["updated_at"] > 0 and (time.time() - last_client_ping > IDLE_TIMEOUT_SEC):
                 wake_event.clear()
                 await wake_event.wait()
@@ -345,6 +344,16 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+        '<circle cx="8" cy="8" r="6" fill="none" stroke="#00ff9d" stroke-width="2"/>'
+        '<circle cx="8" cy="8" r="2" fill="#00ff9d"/></svg>'
+    )
+    return Response(content=svg, media_type="image/svg+xml")
 
 
 @app.get("/")

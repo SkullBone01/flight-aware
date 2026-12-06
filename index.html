@@ -223,8 +223,12 @@ const acGroup = L.layerGroup().addTo(map);
 
 let radarData = null;
 let lockedHex = null;
+let renderedIntelKey = "";
 let audioArmed = false;
 const announcedHexes = new Map();
+const clientIntelCache = new Map();
+const clientTrails = new Map();
+const CAT_MAP = { A1: "LIGHT", A2: "SMALL", A3: "LARGE", A4: "HVY VORTEX", A5: "HEAVY", A6: "HIGH PERF", A7: "ROTORCRAFT" };
 
 function altColor(ac) {
   if (ac.is_emerg) return "#ff3344";
@@ -344,13 +348,39 @@ function renderSigmets(sigmets) {
 async function switchSector(icao) {
   await fetch(`/api/sector/${icao}`, { method: "POST" });
   lockedHex = null;
+  renderedIntelKey = "";
   document.getElementById("sec-VABB").classList.toggle("active", icao === "VABB");
   document.getElementById("sec-VAPO").classList.toggle("active", icao === "VAPO");
   await fetchRadar(true);
 }
 
-function clearLock() { lockedHex = null; renderTarget(); }
-async function lockAircraft(hex) { lockedHex = hex; await renderTarget(); }
+function clearLock() {
+  lockedHex = null;
+  renderedIntelKey = "";
+  renderTarget();
+}
+
+async function lockAircraft(hex) {
+  lockedHex = hex;
+  await renderTarget();
+}
+
+function buildIntelHtml(intel, fallbackReg) {
+  let html = "";
+  if (intel.origin || intel.destination) {
+    html += `<div class="route-box">${intel.origin || "???"} &rarr; ${intel.destination || "???"}</div>`;
+  }
+  if (intel.photo) {
+    html += `<img class="ac-photo" src="${intel.photo}" alt="Aircraft" />`;
+  }
+  if (intel.airline || intel.owner) {
+    html += `<div class="kv"><span>OPERATOR</span><span>${intel.airline || intel.owner}</span></div>`;
+  }
+  if (intel.model || intel.registration || fallbackReg) {
+    html += `<div class="kv"><span>AIRFRAME</span><span>${intel.manufacturer || ""} ${intel.model || ""} (${intel.registration || fallbackReg || "N/A"})</span></div>`;
+  }
+  return html || `<div class="kv"><span>ROUTE / PHOTO</span><span>UNLISTED</span></div>`;
+}
 
 async function renderTarget() {
   const box = document.getElementById("target-box");
@@ -359,6 +389,7 @@ async function renderTarget() {
     return;
   }
   const ac = radarData.aircraft.find(a => a.hex === lockedHex) || radarData.aircraft[0];
+  const intelKey = `${ac.hex}_${ac.callsign}`;
   const color = altColor(ac);
   const altTxt = typeof ac.alt === "number" ? `${ac.alt.toLocaleString()} ft` : ac.alt;
   const vrTxt = ac.vrate ? `${ac.vrate > 0 ? "+" : ""}${ac.vrate} fpm` : "LEVEL";
@@ -377,6 +408,10 @@ async function renderTarget() {
 
   const wakeBadge = ac.wake ? `<span class="pill">${ac.wake}</span>` : "";
   const ilsBadge = ac.ils_gs ? `<span class="pill ils">3° ILS: ${ac.ils_gs}</span>` : "";
+  const cachedIntel = clientIntelCache.get(intelKey);
+  const initialIntelHtml = cachedIntel
+    ? buildIntelHtml(cachedIntel, ac.reg)
+    : `<div class="kv"><span>LOOKING UP ROUTE &amp; AIRFRAME...</span></div>`;
 
   box.innerHTML = `
     <div class="big-val" style="color:${color}">
@@ -384,7 +419,7 @@ async function renderTarget() {
       <span style="font-size:11.5px;opacity:0.85;">${ac.type} [${ac.phase}]</span>
       ${wakeBadge} ${ilsBadge}
     </div>
-    <div id="intel-slot"><div class="kv"><span>LOOKING UP ROUTE &amp; AIRFRAME...</span></div></div>
+    <div id="intel-slot">${initialIntelHtml}</div>
     <div class="kv"><span>ALT / V-RATE</span><span>${altTxt} (${vrTxt})</span></div>
     <div class="kv"><span>GS / HDG / ROLL</span><span>${ac.gs} KT / ${Math.round(ac.track)}° / ${rollTxt}</span></div>
     <div class="kv"><span>DIST / BRG / ELEV</span><span>${ac.dist_nm} NM / ${ac.bearing}° / ${ac.elev_deg}°</span></div>
@@ -397,25 +432,18 @@ async function renderTarget() {
     </div>
   `;
 
+  if (cachedIntel || renderedIntelKey === intelKey) return;
+  renderedIntelKey = intelKey;
+
   try {
     const res = await fetch(`/api/intel/${ac.hex}?callsign=${encodeURIComponent(ac.callsign)}`);
     const intel = await res.json();
-    const slot = document.getElementById("intel-slot");
-    if (!slot) return;
-    let html = "";
-    if (intel.origin || intel.destination) {
-      html += `<div class="route-box">${intel.origin || "???"} &rarr; ${intel.destination || "???"}</div>`;
+    clientIntelCache.set(intelKey, intel);
+    const currentAc = radarData.aircraft.find(a => a.hex === lockedHex) || radarData.aircraft[0];
+    if (currentAc && `${currentAc.hex}_${currentAc.callsign}` === intelKey) {
+      const slot = document.getElementById("intel-slot");
+      if (slot) slot.innerHTML = buildIntelHtml(intel, ac.reg);
     }
-    if (intel.photo) {
-      html += `<img class="ac-photo" src="${intel.photo}" alt="${ac.type}" />`;
-    }
-    if (intel.airline || intel.owner) {
-      html += `<div class="kv"><span>OPERATOR</span><span>${intel.airline || intel.owner}</span></div>`;
-    }
-    if (intel.model || intel.registration) {
-      html += `<div class="kv"><span>AIRFRAME</span><span>${intel.manufacturer} ${intel.model} (${intel.registration || ac.reg || "N/A"})</span></div>`;
-    }
-    slot.innerHTML = html || `<div class="kv"><span>ROUTE / PHOTO</span><span>UNLISTED</span></div>`;
   } catch (e) {}
 }
 
@@ -452,11 +480,9 @@ function renderAircraft() {
   acGroup.clearLayers();
   getFilteredAircraft().forEach(ac => {
     const color = altColor(ac);
-    // Past breadcrumb trail
     if (ac.trail.length > 1) {
       L.polyline(ac.trail, { color, weight: 1.5, opacity: 0.45, interactive: false }).addTo(acGroup);
     }
-    // 60-second nose velocity vector
     if (ac.gs > 30) {
       const distNM = ac.gs / 60;
       const rad = ac.track * Math.PI / 180;
@@ -489,6 +515,100 @@ function renderTrafficList() {
   }).join("");
 }
 
+function haversineNmBrg(lat1, lon1, lat2, lon2) {
+  const toRad = d => d * Math.PI / 180;
+  const p1 = toRad(lat1), p2 = toRad(lat2), dp = toRad(lat2 - lat1), dl = toRad(lon2 - lon1);
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  const dist = 2 * 3440.065 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const y = Math.sin(dl) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+  return {
+    dist_nm: Math.round(dist * 100) / 100,
+    bearing: Math.round(((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360 * 10) / 10
+  };
+}
+
+async function mergeDirectAdsbLol(sec) {
+  try {
+    const r = await fetch(`https://api.adsb.lol/v2/point/${sec.lat}/${sec.lon}/250`);
+    if (!r.ok) return;
+    const raw = (await r.json()).ac || [];
+    if (!raw.length) return;
+
+    const byHex = new Map(radarData.aircraft.map(a => [a.hex, a]));
+    for (const ac of raw) {
+      const hex = (ac.hex || "").toUpperCase();
+      if (!hex || ac.lat == null || ac.lon == null || byHex.has(hex)) continue;
+
+      if (!clientTrails.has(hex)) clientTrails.set(hex, []);
+      const tr = clientTrails.get(hex);
+      tr.push([ac.lat, ac.lon]);
+      if (tr.length > 25) tr.shift();
+
+      const { dist_nm, bearing } = haversineNmBrg(sec.lat, sec.lon, ac.lat, ac.lon);
+      const alt = ac.alt_baro ?? 0;
+      const altNum = typeof alt === "number" ? alt : 0;
+      const vrate = ac.baro_rate || 0;
+      const phase = (alt === "ground" || altNum < 300) ? "GND"
+        : (altNum < 4500 && vrate < -250 && dist_nm < 15) ? "FINAL"
+        : (vrate > 350 ? "CLIMB" : (vrate < -350 ? "DESC" : "CRUISE"));
+
+      let ils_gs = null;
+      if (phase === "FINAL" && altNum > sec.elev_ft && dist_nm > 0.3) {
+        const diff = Math.round((altNum - sec.elev_ft) - (dist_nm * 318.4));
+        ils_gs = Math.abs(diff) <= 250
+          ? `ON GS (${diff >= 0 ? "+" : ""}${diff} ft)`
+          : (diff > 0 ? `HIGH (+${diff} ft)` : `LOW (${diff} ft)`);
+      }
+
+      const squawk = String(ac.squawk || "").trim();
+      const acType = ac.t || "UNK";
+      byHex.set(hex, {
+        hex,
+        callsign: (ac.flight || ac.r || hex).trim(),
+        reg: (ac.r || "").trim(),
+        type: acType,
+        wake: acType === "A388" ? "SUPER" : (CAT_MAP[ac.category] || ""),
+        lat: ac.lat, lon: ac.lon, alt,
+        gs: Math.round(ac.gs || 0), ias: ac.ias, tas: ac.tas, mach: ac.mach,
+        track: ac.track || 0, roll: ac.roll, vrate,
+        nav_alt: ac.nav_altitude_mcp, nav_modes: ac.nav_modes || [],
+        oat: ac.oat, wd: ac.wd, ws: ac.ws,
+        phase, ils_gs, squawk,
+        is_mil: Boolean((ac.dbFlags || 0) & 1),
+        is_emerg: ["7700", "7600", "7500"].includes(squawk),
+        dist_nm, bearing,
+        elev_deg: dist_nm > 0
+          ? Math.round(Math.atan2(Math.max(0, altNum - sec.elev_ft), dist_nm * 6076.12) * 180 / Math.PI * 10) / 10
+          : 0,
+        trail: [...tr],
+      });
+    }
+
+    const merged = Array.from(byHex.values()).sort((a, b) => a.dist_nm - b.dist_nm);
+    radarData.aircraft = merged;
+    radarData.source = `${radarData.source} + ADSB.LOL (DIRECT)`;
+
+    const airborne = merged.filter(a => typeof a.alt === "number" && a.alt > 0);
+    const counts = {};
+    merged.forEach(a => {
+      const p = a.callsign.slice(0, 3);
+      if (a.callsign.length >= 4 && /^[A-Z]{3}$/.test(p)) counts[p] = (counts[p] || 0) + 1;
+    });
+    const top_airlines = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([code, count]) => ({ code, count }));
+    const highest = airborne.length ? airborne.reduce((m, a) => a.alt > m.alt ? a : m) : null;
+    const fastest = airborne.length ? airborne.reduce((m, a) => a.gs > m.gs ? a : m) : null;
+    radarData.stats = {
+      arrivals: merged.filter(a => a.phase === "FINAL" || a.phase === "DESC").length,
+      departures: merged.filter(a => a.phase === "CLIMB").length,
+      cruise: merged.filter(a => a.phase === "CRUISE").length,
+      top_airlines,
+      highest: highest ? `${highest.callsign} (FL${String(Math.round(highest.alt / 100)).padStart(3, "0")})` : "---",
+      fastest: fastest ? `${fastest.callsign} (${fastest.gs} KT)` : "---",
+    };
+  } catch (e) {}
+}
+
 let lastSector = "";
 async function fetchRadar(recenter = false) {
   try {
@@ -496,11 +616,15 @@ async function fetchRadar(recenter = false) {
     radarData = await res.json();
     const sec = radarData.sector_info;
 
+    if (!radarData.source.includes("ADSB.LOL")) {
+      await mergeDirectAdsbLol(sec);
+    }
+
     document.getElementById("sector-title").textContent = `${sec.icao} / ${sec.name}`;
     document.getElementById("feed-src").textContent = radarData.source;
 
     const dot = document.getElementById("status-dot");
-    if (radarData.error) {
+    if (radarData.error && !radarData.aircraft.length) {
       document.getElementById("status").textContent = "API ERR";
       dot.classList.add("err");
     } else {
@@ -536,7 +660,7 @@ async function fetchRadar(recenter = false) {
       }
     });
 
-    renderTarget();
+    await renderTarget();
   } catch (e) {
     document.getElementById("status").textContent = "OFFLINE";
   }
